@@ -1,0 +1,182 @@
+<template name="Recent Traffic Totals (with thresholds and previous rank)" category="traffic">
+    <description>Recent traffic query (with thresholds and previous rank)</description>
+    <section name="Recent Traffic Totals By Time (with thresholds and previous rank)">
+       <description>Recent traffic query (with thresholds and previous rank)</description>
+    <usage>The value is left as a free-form string so it can be entered as anything from 'bytes' to 'count(ipdestination)'</usage>
+       <input label="Select Keys" name="kcols" type="view.rttraffic.key[]" value="ipsource" required="false"/>
+       <input label="Select Value" name="vcol" type="view.rttraffic.value" value="bytes"/>
+       <input label="Aggregation" name="vmode" type="string" value="default">
+          <option value="default"/>
+          <option value="rate"/>
+          <option value="sum"/>
+       </input>
+       <input label="Truncate" name="truncate" type="integer" value="5" />
+       <input label="Interval" name="interval" type="interval.realtime" value="last15minutes" />
+       <input label="Upper Threshold Alert" name="thresh_hi" type="string" value="50e6" required="false" />
+       <input label="Lower Threshold Alert" name="thresh_lo" type="string" value="0" required="false" />
+       <input label="Rank-Change Alert" name="alert" type="string" value="new">
+         <option value="none">No alert</option>
+         <option value="new">New entries</option>
+         <option value="climb">Climbers</option>
+         <option value="any">Any change</option>
+       </input>
+       <input name="severity" type="string" value="warn">
+         <option value="ignore" />
+         <option value="inform" />
+         <option value="warn" />
+         <option value="severe" />
+       </input>
+       <input label="Lookup Names" name="lookupnames" type="string" value="no">
+          <option value="yes" />
+          <option value="no" />
+       </input>
+       <input label="Where" name="where" type="filter.rttraffic" required="false" />
+       <script><![CDATA[
+	   var do_hi = false;
+	   var do_lo = false; 
+	   var test_lo = 0;
+	   var test_hi = 0;
+	   var checked = 0;
+	   var newEntries = 0;
+	   var climbers = 0;
+	   var fallers = 0;
+	   var changes = 0;
+	   var tripped = 0;
+	   var newAndTripped = 0;
+	   var oldAndTripped = 0;
+
+	   if(typeof(thresh_lo) != 'undefined') {
+	       do_lo = true;
+	       test_lo = parseFloat(thresh_lo);
+	   }
+	   
+	   if(typeof(thresh_hi) != 'undefined') {
+	       do_hi = true;
+	       test_hi = parseFloat(thresh_hi);
+	   }
+
+	   var report = Report.current();
+	   var filter = null;
+	   if(typeof(where) != 'undefined')
+	       filter = where;
+	   var view = "rttraffic";
+	   if(vmode != "default") {
+	       vcol = vmode + "(" + vcol + ")";
+	       if("count".equals(vmode)) view = "rtfanout";
+	   }
+
+	   var select = vcol;
+	   if(typeof(kcols) != 'undefined') {
+	       select = kcols + "," + select;
+	       kcols = kcols.split(",");
+	   }
+	   var query = new Query.topN(view,select,filter,interval,vcol,truncate);
+	   query.includeother = false;
+	   if(do_lo && !do_hi)
+	       query.sortorder = "ascending";
+	   var table = query.run();
+	   if("yes" == lookupnames)
+	       table.addressesToNames();
+
+	   var valIdx = table.ncols - 1;
+
+	   // always add threshold status - even if no threshold set
+	   // so that the stored table is consistent
+	   var thstatus = [];
+	   for(var r = 0; r < table.nrows; r++) {
+	       var val = table.cell(r, valIdx);
+	       if(r >= truncate) {
+		   thstatus.push("");
+	       }
+	       else {
+		   if(do_hi && val >= test_hi) {
+		       thstatus.push("EXCEEDED UPPER");
+		   }
+		   else if(do_lo && val < test_lo) {
+		       thstatus.push("BELOW LOWER");
+		   }
+		   else {
+		       thstatus.push("OK");
+		   }
+	       }
+	   }
+	   table.addColumn("Threshold", "string", thstatus);
+
+	   if(alert !== "none") {
+	       if(!report.isScheduled()) {
+		   report.paragraph("Alerts only available when report is scheduled");
+	       }
+	       else if(kcols.length == 0) {
+		   report.paragraph("Alerts only available when one or more key fields are selected");
+	       }
+	       else {
+		   var prev = report.retrieveTable("prev2");
+		   report.storeTable("prev2",table);
+		   if(prev) {
+		       var prevThStatus = prev.column(prev.ncols-1);
+		       var delta = table.previousRank(prev,kcols.length);
+		       table.addColumn("prevrank","integer",delta);
+		       // add commentary and see if we want to raise an event because of rank changes
+		       var commentary = [];
+		       for(var r = 0; r < table.nrows; r++) {
+			   checked++;
+			   var r1 = delta[r]; // counts from 1
+			   var r2 = r+1;      // counts from 1
+			   if(thstatus[r] !== "OK")
+			       tripped++;
+			   comment="";
+			   if(r1 != r2)
+			       changes++;
+			   if(!r1) {
+			       newEntries++;
+			       comment="NEW";
+			       if(thstatus[r] !== "OK")
+				   newAndTripped++;
+			   }
+			   else {
+			       if(prevThStatus[r1-1] === "OK" && thstatus[r] !== "OK")
+				   oldAndTripped++;
+			       if(r1 > r2) {
+				   climbers++;
+				   comment = "+" + (r1 - r2);
+			       }
+			       if(r1 < r2) {
+				   fallers++;
+				   comment = "-" + (r2 - r1);
+			       }
+			   }
+			   commentary.push(comment);
+		       }
+		       table.addColumn("delta", "string", commentary);
+		   }
+	       }
+	   }
+
+	   if(checked > 0) { 
+	       var msg = "new="+newEntries+" climbed="+climbers+" fell="+fallers + " over=" + tripped + " tripped=" + (newAndTripped + oldAndTripped);
+	       report.paragraph(msg);
+	   }
+
+	   // always alert on a freshly tripped threshold, but possibly
+	   // on rank-changes too...
+	   var raiseAlert = ((newAndTripped + oldAndTripped) > 0);
+	   if("new" == alert && newEntries > 0)
+	      raiseAlert = true;
+	   if("climb" == alert && climbers > 0)
+	      raiseAlert = true;
+	   if("any" == alert && changes > 0)
+	      raiseAlert = true;
+
+	   if(raiseAlert && !"ignore".equals(severity)) {
+	       if(!report.isScheduled()) {
+		   report.paragraph("alert tripped but events are only raised when this report is run by the scheduler");
+	       }
+	       else {
+		   report.paragraph("alert tripped, raising event");
+		   report.sendEvent("threshold", severity, msg);
+	       }
+	   }
+report.table(table);  
+       ]]></script>
+    </section> 
+</template>
