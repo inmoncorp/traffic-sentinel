@@ -6,34 +6,53 @@
        <input label="Select Keys" name="kcols" type="view.rttraffic.key[]" value="ipsource" required="false"/>
        <input label="Select Value" name="vcol" type="view.rttraffic.value" value="bytes"/>
        <input label="Aggregation" name="vmode" type="string" value="default">
-          <option value="default"/>
-          <option value="rate"/>
-          <option value="sum"/>
+	  <option value="default"/>
+	  <option value="rate"/>
+	  <option value="sum"/>
        </input>
        <input label="Truncate" name="truncate" type="integer" value="5" />
        <input label="Interval" name="interval" type="interval.realtime" value="last15minutes" />
+       <input label="Memory" name="memory" type="interval.history" value="last24hours" />
        <input label="Upper Threshold Alert" name="thresh_hi" type="string" value="50e6" required="false" />
        <input label="Lower Threshold Alert" name="thresh_lo" type="string" value="0" required="false" />
        <input label="Rank-Change Alert" name="alert" type="string" value="new">
-         <option value="none">No alert</option>
-         <option value="new">New entries</option>
-         <option value="climb">Climbers</option>
-         <option value="any">Any change</option>
+	 <option value="none">No alert</option>
+	 <option value="new">New entries</option>
+	 <option value="climb">Climbers</option>
+	 <option value="any">Any change</option>
        </input>
        <input name="severity" type="string" value="warn">
-         <option value="ignore" />
-         <option value="inform" />
-         <option value="warn" />
-         <option value="severe" />
+	 <option value="ignore" />
+	 <option value="inform" />
+	 <option value="warn" />
+	 <option value="severe" />
        </input>
        <input label="Lookup Names" name="lookupnames" type="string" value="no">
-          <option value="yes" />
-          <option value="no" />
+	  <option value="yes" />
+	  <option value="no" />
        </input>
        <input label="Where" name="where" type="filter.rttraffic" required="false" />
+       <input label="Debug" name="debug" type="string" value="no">
+	  <option value="yes" />
+	  <option value="no" />
+       </input>
        <script><![CDATA[
+	   // Add useful primitives to the Table class.
+	   Table.prototype.shallowCopy = function() {
+	       var ans = Table.create(this.cnames.slice(),
+				      this.ctypes.slice());
+	       for(var rr = 0; rr < this.nrows; rr++)
+		   ans.addRow(this.row(rr));
+	       return ans;
+	   }
+	   Table.prototype.setCell = function(r,c,v) {
+	       this.cdata[c][r] = v;
+	   }
+
+	   // Pararmeter setup.
 	   var do_hi = false;
-	   var do_lo = false; 
+	   var do_lo = false;
+	   var first_run = false;
 	   var test_lo = 0;
 	   var test_hi = 0;
 	   var checked = 0;
@@ -44,27 +63,23 @@
 	   var tripped = 0;
 	   var newAndTripped = 0;
 	   var oldAndTripped = 0;
-
+	   var agedOut = 0;
+	   var storeKey = "rt_prev";
 	   if(typeof(thresh_lo) != 'undefined') {
 	       do_lo = true;
 	       test_lo = parseFloat(thresh_lo);
 	   }
-	   
 	   if(typeof(thresh_hi) != 'undefined') {
 	       do_hi = true;
 	       test_hi = parseFloat(thresh_hi);
 	   }
-
 	   var report = Report.current();
+	   var dbg = (debug == "yes");
+	   function dlog(str) { if(dbg) report.paragraph(str); }
 	   var filter = null;
 	   if(typeof(where) != 'undefined')
 	       filter = where;
-	   var view = "rttraffic";
-	   if(vmode != "default") {
-	       vcol = vmode + "(" + vcol + ")";
-	       if("count".equals(vmode)) view = "rtfanout";
-	   }
-
+	   var view = "traffic";
 	   var select = vcol;
 	   if(typeof(kcols) != 'undefined') {
 	       select = kcols + "," + select;
@@ -77,14 +92,14 @@
 	   var table = query.run();
 	   if("yes" == lookupnames)
 	       table.addressesToNames();
+	   // Value column Index.
+	   var VI = table.ncols - 1;
 
-	   var valIdx = table.ncols - 1;
-
-	   // always add threshold status - even if no threshold set
-	   // so that the stored table is consistent
+	   // Always add threshold status, even if no threshold set,
+	   // so that the stored table is consistent.
 	   var thstatus = [];
 	   for(var r = 0; r < table.nrows; r++) {
-	       var val = table.cell(r, valIdx);
+	       var val = table.cell(r, VI);
 	       if(r >= truncate) {
 		   thstatus.push("");
 	       }
@@ -101,6 +116,12 @@
 	       }
 	   }
 	   table.addColumn("Threshold", "string", thstatus);
+	   var TI = table.ncols - 1;
+	   // table now has keys...,value,status, but there
+	   // are two more columns to be added for display
+	   // in the report that won't go in the storage:
+	   var pr_rank = [];
+	   var commentary = [];
 
 	   if(alert !== "none") {
 	       if(!report.isScheduled()) {
@@ -110,62 +131,134 @@
 		   report.paragraph("Alerts only available when one or more key fields are selected");
 	       }
 	       else {
-		   var prev = report.retrieveTable("prev2");
-		   report.storeTable("prev2",table);
-		   if(prev) {
-		       var prevThStatus = prev.column(prev.ncols-1);
-		       var delta = table.previousRank(prev,kcols.length);
-		       table.addColumn("prevrank","integer",delta);
-		       // add commentary and see if we want to raise an event because of rank changes
-		       var commentary = [];
-		       for(var r = 0; r < table.nrows; r++) {
-			   checked++;
-			   var r1 = delta[r]; // counts from 1
-			   var r2 = r+1;      // counts from 1
-			   if(thstatus[r] !== "OK")
-			       tripped++;
-			   comment="";
-			   if(r1 != r2)
-			       changes++;
-			   if(!r1) {
-			       newEntries++;
-			       comment="NEW";
-			       if(thstatus[r] !== "OK")
-				   newAndTripped++;
+		   var prev = report.retrieveTable(storeKey);
+		   if(prev == null || prev.nrows == 0) {
+		       prev = table.shallowCopy();
+		       first_run = true;
+		       dlog("first time, so use shallowcopy as prev table");
+		   }
+		   if(dbg) {
+		       dlog("==previous table==");
+		       report.table(prev);
+		   }
+		   // get the memory time in mS
+		   var [qt1,qt2] = query.timeRange();
+		   query.interval = memory;
+		   var [mt1,mt2] = query.timeRange();
+		   var memory_mS = mt2 - mt1;
+		   dlog("memory_mS=" + memory_mS);
+		   // establish first-seen, last-seen columns if not there
+		   // (must come at the end so previousRank() still works)
+		   var FS = "firstSeen";
+		   var LS = "lastSeen";
+		   var FI = prev.columnIndex(FS);
+		   var LI = prev.columnIndex(LS);
+		   if (FI == -1) {
+		       prev.addColumn(FS, "time", new Array(prev.nrows).fill(qt1));
+		       FI = prev.columnIndex(FS);
+		   }
+		   if (LI == -1) {
+		       prev.addColumn(LS, "time", new Array(prev.nrows).fill(qt2));
+		       var LI = prev.columnIndex(LS);
+		   }
+		   dlog("firstseen col = " + FI);
+		   dlog("lastseen col = " + LI);
+		   // Wipe all prev values so we can use val==0 to know what was not in the table this time.
+		   prev.cdata[VI] = new Array(prev.nrows).fill(0);
+		   if(dbg) {
+		       dlog("===after value-wipe prev table===");
+		       report.table(prev);
+		   }
+		   // Request the list of previous ranks
+		   // For previousRank() backwards compatibility, ensure that ncols is the same
+		   while(table.ncols < prev.ncols)
+                     table.addColumn("pad", "string", new Array(table.nrows).fill("-"));
+		   pr_rank = table.previousRank(prev, kcols.length);
+		   dlog("pr_rank(keys=" + kcols.length + ")=" + JSON.stringify(pr_rank));
+		   // Create the table we will store for next time.
+		   var storage = Table.create(prev.cnames, prev.ctypes);
+
+		   // Now iterate over the results from this query.
+		   for(var r = 0; r < table.nrows; r++) {
+		       var row = table.row(r);
+		       checked++;
+		       var over = (thstatus[r] !== "OK");
+		       if(over)
+			   tripped++;
+		       var comment="";
+		       var r1 = pr_rank[r]; // rank last time (counts from 1)
+		       var r2 = r+1;        // rank this time (counts from 1)
+		       if(r1 != r2)
+			   changes++;
+		       if(r1) {
+			   // Saw it before.
+			   // Update lastSeen, status and value in prev row
+			   // and then add it to storage table.
+			   var prev_row = prev.row(r1-1);
+			   var prev_over = (prev_row[TI] !== "OK");
+			   if(over && !prev_over)
+			       oldAndTripped++;
+			   if(r1 > r2) {
+			       climbers++;
+			       comment = "+" + (r1 - r2);
 			   }
-			   else {
-			       if(prevThStatus[r1-1] === "OK" && thstatus[r] !== "OK")
-				   oldAndTripped++;
-			       if(r1 > r2) {
-				   climbers++;
-				   comment = "+" + (r1 - r2);
-			       }
-			       if(r1 < r2) {
-				   fallers++;
-				   comment = "-" + (r2 - r1);
-			       }
+			   if(r1 < r2) {
+			       fallers++;
+			       comment = "-" + (r2 - r1);
 			   }
-			   commentary.push(comment);
+			   prev_row[LI] = qt2;
+			   prev_row[TI] = row[TI];
+			   prev_row[VI] = row[VI];
+			   storage.addRow(prev_row);
 		       }
-		       table.addColumn("delta", "string", commentary);
+		       else {
+			   // New entry.
+			   // Add from table direct to storage table.
+			   newEntries++;
+			   comment="NEW";
+			   if(over)
+			       newAndTripped++;
+			   row[FI] = qt1;
+			   row[LI] = qt2;
+			   storage.addRow(row);
+		       }
+		       commentary.push(comment);
+		   }
+
+		   // Copy across the other remembered tail entries to the storage table
+		   // provided they have not expired.
+		   // These will have value==0 since they didn't appear this time.
+		   for(var rr = 0; rr < prev.nrows; rr++) {
+		       var vv = prev.cell(rr, VI);
+		       if(vv) {
+			   var ls = prev.cell(rr, LI);
+			   if((qt2 - ls) < memory_mS)
+			       storage.addRow(prev.row(rr));
+			   else {
+			       dlog("agedOut because (" + qt2 + ") - (" + ls + ") < (" + memory_mS +")");
+			       agedOut++;
+			   }
+		       }
+		   }
+		   // Now we can store the table with (keys...,value,firstSeen,lastSeen)
+		   // as the remembered state (where only the first n entries have value > 0)
+		   report.storeTable(storeKey, storage);
+		   if(dbg)
+		       report.table(storage);
+		   if(dbg || checked > 0) {
+		       var msg = "new="+newEntries+" climbed="+climbers+" fell="+fallers + " over=" + tripped + " tripped=" + (newAndTripped + oldAndTripped) + " agedOut=" + agedOut;
+		       report.paragraph(msg);
 		   }
 	       }
 	   }
-
-	   if(checked > 0) { 
-	       var msg = "new="+newEntries+" climbed="+climbers+" fell="+fallers + " over=" + tripped + " tripped=" + (newAndTripped + oldAndTripped);
-	       report.paragraph(msg);
-	   }
-
-	   // always alert on a freshly tripped threshold, but possibly
-	   // on rank-changes too...
+	   // Always alert on a freshly tripped threshold, but possibly on rank-changes too...
 	   var raiseAlert = ((newAndTripped + oldAndTripped) > 0);
 	   if("new" == alert && newEntries > 0)
-	      raiseAlert = true;
+	       raiseAlert = true;
 	   if("climb" == alert && climbers > 0)
-	      raiseAlert = true;
+	       raiseAlert = true;
 	   if("any" == alert && changes > 0)
-	      raiseAlert = true;
+	       raiseAlert = true;
 
 	   if(raiseAlert && !"ignore".equals(severity)) {
 	       if(!report.isScheduled()) {
@@ -176,7 +269,9 @@
 		   report.sendEvent("threshold", severity, msg);
 	       }
 	   }
-report.table(table);  
+	   table.addColumn("prevrank", "integer", pr_rank);
+	   table.addColumn("delta", "string", commentary);
+	   report.table(table);
        ]]></script>
-    </section> 
+    </section>
 </template>
